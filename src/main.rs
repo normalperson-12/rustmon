@@ -2,16 +2,17 @@
 use std::{
     fs,
     io,
+    process::{self, Command},
     time::{Duration, Instant},
 };
 
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     widgets::{
         Block, Borders, Cell, Gauge, Paragraph, Row,
-        Table, TableState,
+        Table, TableState, Clear,
     },
     Frame,
 };
@@ -34,6 +35,8 @@ struct App {
     previous_cpu: (u64, u64),
     last_update: Instant,
     table_state: TableState,
+    confirm: Option<(u32, String)>, // process waiting for a yes/no
+    message: String,
 }
 
 impl App {
@@ -53,6 +56,8 @@ impl App {
             previous_cpu: read_cpu(),
             last_update: Instant::now(),
             table_state,
+            confirm: None,
+            message: String::new(),
         }
     }
 
@@ -85,7 +90,15 @@ impl App {
 
         self.uptime = read_uptime();
         self.load = read_load();
+        let pid = self.processes.get(self.selected).map(|p| p.pid);
         self.processes = read_processes();
+
+        // Follow the same process, unless we're at the top of the list.
+        if self.selected > 0 {
+            if let Some(i) = self.processes.iter().position(|p| Some(p.pid) == pid) {
+                self.selected = i;
+            }
+        }
 
         if self.processes.is_empty() {
             self.selected = 0;
@@ -111,6 +124,41 @@ impl App {
         }
 
         self.table_state.select(Some(self.selected));
+    }
+
+    fn ask_kill(&mut self) {
+        let Some(p) = self.processes.get(self.selected) else {
+            return;
+        };
+
+        if p.pid == 1 || p.pid == process::id() {
+            self.message = format!("{} is protected", p.name);
+        } else {
+            self.confirm = Some((p.pid, p.name.clone()));
+        }
+    }
+
+    fn kill(&mut self, pid: u32, name: &str, signal: &str) {
+        // Make sure the PID still belongs to the process we asked about.
+        let current = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let same = current
+            .lines()
+            .find_map(|l| l.strip_prefix("Name:"))
+            .is_some_and(|n| n.trim() == name);
+
+        if !same {
+            self.message = format!("{name} already exited");
+            return;
+        }
+
+        let result = Command::new("kill")
+            .args(["-s", signal, &pid.to_string()])
+            .output();
+
+        self.message = match result {
+            Ok(out) if out.status.success() => format!("Sent {signal} to {name} ({pid})"),
+            _ => format!("Could not end {name} ({pid}): no permission or already gone"),
+        };
     }
 }
 
@@ -265,7 +313,7 @@ fn ui(frame: &mut Frame, app: &mut App) {
         .gauge_style(Style::default().fg(Color::Green))
         .percent(app.memory.clamp(0.0, 100.0) as u16)
         .label(format!(
-            "{:.1}%  {:.2}/{:.2} GB",
+            "{:.1}%  {:.2}/{:.2} GiB",
             app.memory, app.used_ram, app.total_ram
         ));
 
@@ -280,12 +328,10 @@ fn ui(frame: &mut Frame, app: &mut App) {
         .split(layout[3]);
 
     let info = Paragraph::new(format!(
-        "\n Uptime:\n {}\n\n Processes:\n {}\n\n Load average:\n {}\n\n CPU: {:.1}%\n RAM: {:.1}%",
+        "\n Uptime:\n {}\n\n Processes:\n {}\n\n Load average:\n {}",
         app.uptime,
         app.processes.len(),
-        app.load,
-        app.cpu,
-        app.memory
+        app.load
     ))
     .block(
         Block::default()
@@ -342,17 +388,43 @@ fn ui(frame: &mut Frame, app: &mut App) {
     );
 
     let footer = Paragraph::new(
-        " [UP/DOWN] Select process   [Q] Quit   |   RUSTMON v4"
+        format!(" [UP/DOWN] Select  [K] Kill  [Q] Quit  |  {}", app.message)
     )
     .style(Style::default().fg(Color::Yellow))
     .block(Block::default().borders(Borders::ALL));
 
     frame.render_widget(footer, layout[4]);
+
+    if let Some((pid, name)) = &app.confirm {
+        let screen = frame.area();
+        let width = screen.width.min(50);
+        let height = screen.height.min(6);
+        let area = Rect::new(
+            (screen.width - width) / 2,
+            (screen.height - height) / 2,
+            width,
+            height,
+        );
+
+        let popup = Paragraph::new(format!(
+            " End {name} (PID {pid})?\n\n [Y] Ask it to close   [F] Force kill\n Any other key cancels"
+        ))
+        .block(
+            Block::default()
+                .title(" CONFIRM ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red)),
+        );
+
+        frame.render_widget(Clear, area);
+        frame.render_widget(popup, area);
+    }
 }
 
 fn main() -> io::Result<()> {
-    ratatui::run(|mut terminal| {
+    ratatui::run(|terminal| {
         let mut app = App::new();
+        app.refresh();
 
         loop {
             if app.last_update.elapsed() >= Duration::from_secs(1) {
@@ -363,10 +435,25 @@ fn main() -> io::Result<()> {
 
             if event::poll(Duration::from_millis(100))? {
                 if let Event::Key(key) = event::read()? {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+
+                    // While the popup is open, keys only answer it.
+                    if let Some((pid, name)) = app.confirm.take() {
+                        match key.code {
+                            KeyCode::Char('y') => app.kill(pid, &name, "TERM"),
+                            KeyCode::Char('f') => app.kill(pid, &name, "KILL"),
+                            _ => app.message = String::from("Cancelled"),
+                        }
+                        continue;
+                    }
+
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
                         KeyCode::Down => app.move_selection(true),
                         KeyCode::Up => app.move_selection(false),
+                        KeyCode::Char('k') | KeyCode::Delete => app.ask_kill(),
                         _ => {}
                     }
                 }
